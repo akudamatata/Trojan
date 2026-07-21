@@ -2,67 +2,90 @@ package core
 
 import (
 	"sync"
-	"time"
 
 	"github.com/syndtr/goleveldb/leveldb"
+	"github.com/syndtr/goleveldb/leveldb/errors"
 )
 
 var dbPath = "/var/lib/trojan-manager"
-var dbMu sync.Mutex
 
-// openDBWithRetry 带有退避重试的数据库打开方法，解决多协程/多进程并发锁冲突问题
-func openDBWithRetry() (*leveldb.DB, error) {
-	var db *leveldb.DB
-	var err error
-	for i := 0; i < 10; i++ {
-		db, err = leveldb.OpenFile(dbPath, nil)
-		if err == nil {
-			return db, nil
-		}
-		time.Sleep(10 * time.Millisecond)
+// dbMu 保护 globalDB 的初始化，确保单例安全
+var dbMu sync.RWMutex
+var globalDB *leveldb.DB
+
+// getDB 获取全局单例数据库连接。
+// 程序生命周期内只打开一次 LevelDB，并发读写复用该句柄，
+// 避免频繁 Open/Close 导致碎片堆积、Compaction 停滞和文件锁超时。
+func getDB() (*leveldb.DB, error) {
+	// 快路径：已初始化，直接返回
+	dbMu.RLock()
+	if globalDB != nil {
+		defer dbMu.RUnlock()
+		return globalDB, nil
 	}
-	return nil, err
-}
+	dbMu.RUnlock()
 
-// GetValue 获取leveldb值
-func GetValue(key string) (string, error) {
+	// 慢路径：首次初始化
 	dbMu.Lock()
 	defer dbMu.Unlock()
 
-	db, err := openDBWithRetry()
+	// 双重检查，防止并发初始化
+	if globalDB != nil {
+		return globalDB, nil
+	}
+
+	db, err := leveldb.OpenFile(dbPath, nil)
+	if err != nil {
+		// 尝试自动修复损坏的数据库
+		db, err = leveldb.RecoverFile(dbPath, nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	globalDB = db
+	return globalDB, nil
+}
+
+// CloseDB 优雅关闭全局数据库连接（程序退出时调用）
+func CloseDB() {
+	dbMu.Lock()
+	defer dbMu.Unlock()
+	if globalDB != nil {
+		globalDB.Close()
+		globalDB = nil
+	}
+}
+
+// GetValue 获取 leveldb 值
+func GetValue(key string) (string, error) {
+	db, err := getDB()
 	if err != nil {
 		return "", err
 	}
-	defer db.Close()
 	result, err := db.Get([]byte(key), nil)
 	if err != nil {
+		if err == errors.ErrNotFound {
+			return "", err
+		}
 		return "", err
 	}
 	return string(result), nil
 }
 
-// SetValue 设置leveldb值
+// SetValue 设置 leveldb 值
 func SetValue(key string, value string) error {
-	dbMu.Lock()
-	defer dbMu.Unlock()
-
-	db, err := openDBWithRetry()
+	db, err := getDB()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
 	return db.Put([]byte(key), []byte(value), nil)
 }
 
-// DelValue 删除值
+// DelValue 删除 leveldb 值
 func DelValue(key string) error {
-	dbMu.Lock()
-	defer dbMu.Unlock()
-
-	db, err := openDBWithRetry()
+	db, err := getDB()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
 	return db.Delete([]byte(key), nil)
 }

@@ -3,15 +3,20 @@ package web
 import (
 	"embed"
 	"fmt"
-	"github.com/gin-contrib/gzip"
-	"github.com/gin-gonic/gin"
 	"io/fs"
 	"net/http"
+	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"trojan/core"
 	"trojan/util"
 	"trojan/web/controller"
+
+	"github.com/gin-contrib/gzip"
+	"github.com/gin-gonic/gin"
 )
+
 
 //go:embed templates/*
 var f embed.FS
@@ -288,6 +293,16 @@ func Start(host string, port, timeout int, isSSL bool) {
 	core.GetMysql().CreateTable()
 	core.StartDaemon()
 	util.OpenPort(port)
+
+	// 优雅关闭：监听退出信号，确保 LevelDB 全局句柄在程序退出前正常关闭
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		<-quit
+		core.CloseDB()
+		os.Exit(0)
+	}()
+
 	if isSSL {
 		config := core.GetConfig()
 		ssl := &config.SSl
