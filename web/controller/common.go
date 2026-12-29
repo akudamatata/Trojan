@@ -473,7 +473,15 @@ func ApplyCert() *ResponseBody {
 		util.ExecCommandWithResult("/root/.acme.sh/acme.sh --upgrade")
 	}
 
-	// 2. 使用 Let's Encrypt 申请
+	// 2. 临时停用 Nginx 释放 80 端口，使用 --standalone 模式申请双域名证书
+	util.ExecCommandWithResult("systemctl stop nginx")
+	nginxStarted := false
+	defer func() {
+		if !nginxStarted {
+			util.ExecCommandWithResult("systemctl start nginx")
+		}
+	}()
+
 	email := "admin@" + domain
 	util.ExecCommandWithResult(fmt.Sprintf("bash /root/.acme.sh/acme.sh --server letsencrypt --register-account -m %s", email))
 
@@ -481,7 +489,7 @@ func ApplyCert() *ResponseBody {
 	if camoDomain != "" {
 		issueCommand += fmt.Sprintf(" -d %s", camoDomain)
 	}
-	issueCommand += " --webroot /usr/share/nginx/html --keylength ec-256 --force --server letsencrypt --debug"
+	issueCommand += " --standalone --keylength ec-256 --force --server letsencrypt --debug"
 
 	// 捕获申请日志
 	cmdLog := util.ExecCommandWithResult(issueCommand)
@@ -495,6 +503,7 @@ func ApplyCert() *ResponseBody {
 		core.WriteTls(crtFile, keyFile, domain)
 		if camoDomain != "" {
 			trojan.ConfigureNginx(domain, camoDomain)
+			nginxStarted = true
 		}
 	}
 
