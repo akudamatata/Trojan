@@ -1,4 +1,4 @@
-package controller
+﻿package controller
 
 import (
 	"bufio"
@@ -10,19 +10,19 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
 	"time"
 	"trojan/core"
 	"trojan/trojan"
+	"trojan/web/sub"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
 )
 
-// UserList 获取用户列表
+// UserList 鑾峰彇鐢ㄦ埛鍒楄〃
 func UserList(requestUser string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -51,9 +51,19 @@ func UserList(requestUser string) *ResponseBody {
 		domain = camoDomain
 	}
 
-	// 获取当前在线用户名列表
-	activeIPs := getActiveClientIPs()
-	onlineUsers := mysql.GetOnlineUsernames(activeIPs)
+	// 直接从内存中的 ActiveConns 获取当前在线用户名列表（Username 来自密码哈希反查，不受 Nginx 反代 127.0.0.1 影响）
+	core.ActiveConnsMu.RLock()
+	onlineUserMap := make(map[string]bool)
+	for _, conn := range core.ActiveConns {
+		if conn.Username != "" && conn.Username != "unknown" {
+			onlineUserMap[conn.Username] = true
+		}
+	}
+	core.ActiveConnsMu.RUnlock()
+	onlineUsers := make([]string, 0, len(onlineUserMap))
+	for u := range onlineUserMap {
+		onlineUsers = append(onlineUsers, u)
+	}
 
 	responseBody.Data = map[string]interface{}{
 		"domain":      domain,
@@ -64,7 +74,7 @@ func UserList(requestUser string) *ResponseBody {
 	return &responseBody
 }
 
-// PageUserList 分页查询获取用户列表
+// PageUserList 鍒嗛〉鏌ヨ鑾峰彇鐢ㄦ埛鍒楄〃
 func PageUserList(curPage int, pageSize int) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -87,40 +97,42 @@ func PageUserList(curPage int, pageSize int) *ResponseBody {
 	return &responseBody
 }
 
-// CreateUser 创建用户
+// CreateUser 鍒涘缓鐢ㄦ埛
 func CreateUser(username string, password string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
 	if username == "admin" {
-		responseBody.Msg = "不能创建用户名为admin的用户!"
+		responseBody.Msg = "涓嶈兘鍒涘缓鐢ㄦ埛鍚嶄负admin鐨勭敤鎴?"
 		return &responseBody
 	}
 	mysql := core.GetMysql()
 	if user := mysql.GetUserByName(username); user != nil {
-		responseBody.Msg = "已存在用户名为: " + username + " 的用户!"
+		responseBody.Msg = "宸插瓨鍦ㄧ敤鎴峰悕涓? " + username + " 鐨勭敤鎴?"
 		return &responseBody
 	}
 	pass, err := base64.StdEncoding.DecodeString(password)
 	if err != nil {
-		responseBody.Msg = "Base64解码失败: " + err.Error()
+		responseBody.Msg = "Base64瑙ｇ爜澶辫触: " + err.Error()
 		return &responseBody
 	}
 	if user := mysql.GetUserByPass(password); user != nil {
-		responseBody.Msg = "已存在密码为: " + string(pass) + " 的用户!"
+		responseBody.Msg = "宸插瓨鍦ㄥ瘑鐮佷负: " + string(pass) + " 鐨勭敤鎴?"
 		return &responseBody
 	}
 	if err := mysql.CreateUser(username, password, string(pass)); err != nil {
 		responseBody.Msg = err.Error()
+	} else {
+		core.ClearUserCache()
 	}
 	return &responseBody
 }
 
-// UpdateUser 更新用户
+// UpdateUser 鏇存柊鐢ㄦ埛
 func UpdateUser(id uint, username string, password string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
 	if username == "admin" {
-		responseBody.Msg = "不能更改用户名为admin的用户!"
+		responseBody.Msg = "涓嶈兘鏇存敼鐢ㄦ埛鍚嶄负admin鐨勭敤鎴?"
 		return &responseBody
 	}
 	mysql := core.GetMysql()
@@ -131,28 +143,30 @@ func UpdateUser(id uint, username string, password string) *ResponseBody {
 	}
 	if userList[0].Username != username {
 		if user := mysql.GetUserByName(username); user != nil {
-			responseBody.Msg = "已存在用户名为: " + username + " 的用户!"
+			responseBody.Msg = "宸插瓨鍦ㄧ敤鎴峰悕涓? " + username + " 鐨勭敤鎴?"
 			return &responseBody
 		}
 	}
 	pass, err := base64.StdEncoding.DecodeString(password)
 	if err != nil {
-		responseBody.Msg = "Base64解码失败: " + err.Error()
+		responseBody.Msg = "Base64瑙ｇ爜澶辫触: " + err.Error()
 		return &responseBody
 	}
 	if userList[0].Password != password {
 		if user := mysql.GetUserByPass(password); user != nil {
-			responseBody.Msg = "已存在密码为: " + string(pass) + " 的用户!"
+			responseBody.Msg = "宸插瓨鍦ㄥ瘑鐮佷负: " + string(pass) + " 鐨勭敤鎴?"
 			return &responseBody
 		}
 	}
 	if err := mysql.UpdateUser(id, username, password, string(pass)); err != nil {
 		responseBody.Msg = err.Error()
+	} else {
+		core.ClearUserCache()
 	}
 	return &responseBody
 }
 
-// DelUser 删除用户
+// DelUser 鍒犻櫎鐢ㄦ埛
 func DelUser(id uint) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -160,12 +174,13 @@ func DelUser(id uint) *ResponseBody {
 	if err := mysql.DeleteUser(id); err != nil {
 		responseBody.Msg = err.Error()
 	} else {
+		core.ClearUserCache()
 		trojan.Restart()
 	}
 	return &responseBody
 }
 
-// SetExpire 设置用户过期
+// SetExpire 璁剧疆鐢ㄦ埛杩囨湡
 func SetExpire(id uint, useDays uint) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -176,7 +191,7 @@ func SetExpire(id uint, useDays uint) *ResponseBody {
 	return &responseBody
 }
 
-// CancelExpire 取消设置用户过期
+// CancelExpire 鍙栨秷璁剧疆鐢ㄦ埛杩囨湡
 func CancelExpire(id uint) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -187,7 +202,7 @@ func CancelExpire(id uint) *ResponseBody {
 	return &responseBody
 }
 
-// ClashSubInfo 获取clash订阅/通用订阅信息
+// ClashSubInfo 鑾峰彇clash璁㈤槄/閫氱敤璁㈤槄淇℃伅
 func ClashSubInfo(c *gin.Context) {
 	token := c.Query("token")
 	if token == "" {
@@ -211,14 +226,13 @@ func ClashSubInfo(c *gin.Context) {
 	if user != nil {
 		pass, _ := base64.StdEncoding.DecodeString(user.Password)
 		if password == string(pass) {
-			// 记录订阅拉取日志
+			// 璁板綍璁㈤槄鎷夊彇鏃ュ織
 			clientIP := c.ClientIP()
 			userAgent := c.Request.UserAgent()
 			go func() {
 				country, region, city, isp := queryGeoIP(clientIP)
 				mysql.SaveUserSubLog(username, clientIP, userAgent, country, region, city, isp)
 			}()
-			var wsData, wsHost string
 			userInfo := fmt.Sprintf("upload=%d, download=%d", user.Upload, user.Download)
 			if user.Quota != -1 {
 				userInfo = fmt.Sprintf("%s, total=%d", userInfo, user.Quota)
@@ -231,80 +245,37 @@ func ClashSubInfo(c *gin.Context) {
 			c.Header("content-disposition", fmt.Sprintf("attachment; filename=%s", user.Username))
 			c.Header("subscription-userinfo", userInfo)
 
-			domain, port := trojan.GetDomainAndPort()
-			camoDomain, _ := core.GetValue("camouflage_domain")
-			targetDomain := domain
-			if camoDomain != "" {
-				targetDomain = camoDomain
+			cfg := loadSubConfig()
+			if tpl := c.Query("tpl"); tpl != "" {
+				cfg.Template = sub.NormalizeTemplate(tpl)
 			}
-			
-			configData := string(core.Load(""))
-			wsEnabled := gjson.Get(configData, "websocket").Exists() && gjson.Get(configData, "websocket.enabled").Bool()
-			var wsPath, wsHostHeader string
-			if wsEnabled {
-				wsPath = gjson.Get(configData, "websocket.path").String()
-				if gjson.Get(configData, "websocket.host").Exists() {
-					wsHostHeader = gjson.Get(configData, "websocket.host").String()
-				}
+			if udpParam := c.Query("udp"); udpParam != "" {
+				cfg.UDP = udpParam == "true" || udpParam == "1"
+			}
+			if scvParam := c.Query("scv"); scvParam != "" {
+				cfg.SkipCertVerify = scvParam == "true" || scvParam == "1"
 			}
 
-			flag := c.Query("flag")
-			if flag == "shadowrocket" || flag == "rocket" || flag == "universal" || flag == "base64" {
-				val := url.Values{}
-				if camoDomain == "" {
-					val.Set("sni", domain)
-				}
-				if wsEnabled {
-					val.Set("type", "ws")
-					if wsPath != "" {
-						val.Set("path", wsPath)
-					}
-					if wsHostHeader != "" {
-						val.Set("host", wsHostHeader)
-					}
-				}
-				nodeName := fmt.Sprintf("%s:%d", targetDomain, port)
-				uri := fmt.Sprintf("trojan://%s@%s:%d?%s#%s", 
-					url.PathEscape(password), targetDomain, port, val.Encode(), url.PathEscape(nodeName))
-				
-				result := base64.StdEncoding.EncodeToString([]byte(uri + "\n"))
-				c.String(200, result)
+			nodes := BuildUserNodes(password, cfg)
+			target := sub.DetectTarget(c.Query("target"), c.Query("flag"), userAgent)
+			if target == sub.TargetBase64 {
+				c.String(200, sub.RenderBase64(nodes))
 				return
 			}
 
-			name := fmt.Sprintf("%s:%d", targetDomain, port)
-			if wsEnabled {
-				if wsHostHeader != "" {
-					wsHost = fmt.Sprintf(", headers: {Host: %s}", wsHostHeader)
-				}
-				wsOpt := fmt.Sprintf("{path: %s%s}", wsPath, wsHost)
-				wsData = fmt.Sprintf(", network: ws, udp: true, ws-opts: %s", wsOpt)
+			yamlOut, err := sub.RenderClashYAML(nodes, cfg, clashRules(), leveldbRuleStore{})
+			if err != nil {
+				c.String(500, "render clash config error: "+err.Error())
+				return
 			}
-			sniStr := ""
-			if camoDomain == "" {
-				sniStr = fmt.Sprintf(", sni: %s", domain)
-			}
-			proxyData := fmt.Sprintf("  - {name: %s, server: %s, port: %d, type: trojan, password: %s%s%s}",
-				name, targetDomain, port, password, sniStr, wsData)
-			result := fmt.Sprintf(`proxies:
-%s
-
-proxy-groups:
-  - name: PROXY
-    type: select
-    proxies:
-      - %s
-
-%s
-`, proxyData, name, clashRules())
-			c.String(200, result)
+			c.String(200, yamlOut)
 			return
 		}
 	}
 	c.String(200, "token is error")
 }
 
-// UserIPStatus 结构体，用于返回用户的 IP 连接状态（含缓存的 GeoIP 信息）
+// UserIPStatus 缁撴瀯浣擄紝鐢ㄤ簬杩斿洖鐢ㄦ埛鐨?IP 杩炴帴鐘舵€侊紙鍚紦瀛樼殑 GeoIP 淇℃伅锛?
 type UserIPStatus struct {
 	IP       string `json:"ip"`
 	IsActive bool   `json:"is_active"`
@@ -315,32 +286,15 @@ type UserIPStatus struct {
 	IsBanned bool   `json:"is_banned"`
 }
 
-// getActiveClientIPs 从系统网络套接字中获取当前活跃连接的所有 IP
+// getActiveClientIPs 从内存活跃连接表 ActiveConns 中获取当前活跃的真实客户端 IP（过滤回环地址）
 func getActiveClientIPs() []string {
-	_, port := trojan.GetDomainAndPort()
-	cmdStr := fmt.Sprintf("ss -t -H -a sport = :%d", port)
-	out, err := exec.Command("bash", "-c", cmdStr).CombinedOutput()
-	if err != nil {
-		return []string{}
-	}
+	core.ActiveConnsMu.RLock()
+	defer core.ActiveConnsMu.RUnlock()
 
 	ipMap := make(map[string]bool)
-	scanner := bufio.NewScanner(bytes.NewReader(out))
-	for scanner.Scan() {
-		fields := strings.Fields(scanner.Text())
-		if len(fields) >= 5 {
-			peer := fields[4]
-			if idx := strings.LastIndex(peer, ":"); idx != -1 {
-				ip := peer[:idx]
-				ip = strings.Trim(ip, "[]")
-				if parsedIP := net.ParseIP(ip); parsedIP != nil {
-					if ipv4 := parsedIP.To4(); ipv4 != nil {
-						ipMap[ipv4.String()] = true
-					} else {
-						ipMap[parsedIP.String()] = true
-					}
-				}
-			}
+	for _, conn := range core.ActiveConns {
+		if conn.ClientIP != "" && conn.ClientIP != "127.0.0.1" && conn.ClientIP != "::1" {
+			ipMap[conn.ClientIP] = true
 		}
 	}
 
@@ -351,7 +305,7 @@ func getActiveClientIPs() []string {
 	return ips
 }
 
-// UserDetail 获取用户详情（包括最近IP和Top10网站）
+// UserDetail 鑾峰彇鐢ㄦ埛璇︽儏锛堝寘鎷渶杩慖P鍜孴op10缃戠珯锛?
 func UserDetail(username string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -375,7 +329,7 @@ func UserDetail(username string) *ResponseBody {
 	}
 
 	bannedIPMap := make(map[string]bool)
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db != nil {
 		rows, err := db.Query("SELECT ip FROM ip_blacklist WHERE expire_at IS NULL OR expire_at > NOW()")
 		if err == nil {
@@ -387,7 +341,6 @@ func UserDetail(username string) *ResponseBody {
 			}
 			rows.Close()
 		}
-		db.Close()
 	}
 
 	var ipStatusList []UserIPStatus
@@ -403,11 +356,6 @@ func UserDetail(username string) *ResponseBody {
 		})
 	}
 
-	domains, err := mysql.GetUserTopDomains(username, 10)
-	if err != nil {
-		domains = []core.UserDomain{}
-	}
-
 	domain, port := trojan.GetDomainAndPort()
 	camoDomain, _ := core.GetValue("camouflage_domain")
 	if camoDomain != "" {
@@ -417,21 +365,21 @@ func UserDetail(username string) *ResponseBody {
 	responseBody.Data = map[string]interface{}{
 		"id":         user.ID,
 		"username":   user.Username,
-		"password":   user.Password, // 返回 Base64 编码的明文密码以生成分享订阅链接
+		"password":   user.Password, // 杩斿洖 Base64 缂栫爜鐨勬槑鏂囧瘑鐮佷互鐢熸垚鍒嗕韩璁㈤槄閾炬帴
 		"download":   user.Download,
 		"upload":     user.Upload,
 		"quota":      user.Quota,
 		"useDays":    user.UseDays,
 		"expiryDate": user.ExpiryDate,
 		"ips":        ipStatusList,
-		"domains":    domains,
+		"domains":    []interface{}{},
 		"domain":     domain,
 		"port":       port,
 	}
 	return &responseBody
 }
 
-// SaveIPGeo 前端查询到 GeoIP 后回写缓存到数据库
+// SaveIPGeo 鍓嶇鏌ヨ鍒?GeoIP 鍚庡洖鍐欑紦瀛樺埌鏁版嵁搴?
 func SaveIPGeo(username, ip, country, region, city, isp string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -442,11 +390,11 @@ func SaveIPGeo(username, ip, country, region, city, isp string) *ResponseBody {
 	return &responseBody
 }
 
-// queryGeoIP 从 Go 后台发起 GeoIP 查询
+// queryGeoIP 浠?Go 鍚庡彴鍙戣捣 GeoIP 鏌ヨ
 func queryGeoIP(ip string) (country, region, city, isp string) {
 	country, region, city, isp = "unknown", "", "", "unknown"
 	if ip == "127.0.0.1" || ip == "::1" || strings.HasPrefix(ip, "192.168.") || strings.HasPrefix(ip, "10.") {
-		return "局域网", "", "", "Local Network"
+		return "灞€鍩熺綉", "", "", "Local Network"
 	}
 	client := http.Client{Timeout: 3 * time.Second}
 	resp, err := client.Get(fmt.Sprintf("http://ip-api.com/json/%s?lang=zh-CN", ip))
@@ -480,7 +428,7 @@ func queryGeoIP(ip string) (country, region, city, isp string) {
 	return
 }
 
-// getActiveSocketsWithPort 获取所有当前活跃的远程 socket 连接（包含 IP 与端口）
+// getActiveSocketsWithPort 鑾峰彇鎵€鏈夊綋鍓嶆椿璺冪殑杩滅▼ socket 杩炴帴锛堝寘鍚?IP 涓庣鍙ｏ級
 func getActiveSocketsWithPort() []string {
 	_, port := trojan.GetDomainAndPort()
 	cmdStr := fmt.Sprintf("ss -t -H -a sport = :%d", port)
@@ -512,68 +460,20 @@ func getActiveSocketsWithPort() []string {
 	return ipPorts
 }
 
-// GetActiveConnections 获取用户的实时活跃连接列表
+// GetActiveConnections 获取用户的实时活跃连接列表（直接读取内存 ActiveConns）
 func GetActiveConnections(username string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
 
-	// 1. 获取所有当前活跃的远程 socket 连接
-	activeIPPorts := getActiveSocketsWithPort()
-
-	// 2. 清理内存中已经关闭的会话，并保证当前活跃会话在内存 map 中
-	core.ActiveConnsMu.Lock()
-	activeMap := make(map[string]bool)
-	for _, ipPort := range activeIPPorts {
-		activeMap[ipPort] = true
-	}
-
-	// 删除 ActiveConns 中已关闭的会话
-	for ipPort := range core.ActiveConns {
-		if !activeMap[ipPort] {
-			delete(core.ActiveConns, ipPort)
-		}
-	}
-
-	// 补充没有记录在 ActiveConns 里的活跃连接
-	mysql := core.GetMysql()
-	for _, ipPort := range activeIPPorts {
-		if _, ok := core.ActiveConns[ipPort]; !ok {
-			parts := strings.SplitN(ipPort, ":", 2)
-			if len(parts) == 2 {
-				// 反查用户名
-				connUser := ""
-				rows, err := mysql.GetDB().Query("SELECT username FROM user_ips WHERE client_ip = ? LIMIT 1", parts[0])
-				if err == nil {
-					if rows.Next() {
-						rows.Scan(&connUser)
-					}
-					rows.Close()
-				}
-				if connUser == "" {
-					connUser = "unknown"
-				}
-
-				core.ActiveConns[ipPort] = &core.ActiveConnection{
-					Username:    connUser,
-					ClientIP:    parts[0],
-					ClientPort:  parts[1],
-					TargetHost:  "Direct Tunnel",
-					ConnectedAt: time.Now().Add(-5 * time.Second),
-				}
-			}
-		}
-	}
-
-	// 3. 过滤出当前用户的会话
+	core.ActiveConnsMu.RLock()
 	var userConns []core.ActiveConnection
 	for _, conn := range core.ActiveConns {
 		if conn.Username == username {
 			userConns = append(userConns, *conn)
 		}
 	}
-	core.ActiveConnsMu.Unlock()
+	core.ActiveConnsMu.RUnlock()
 
-	// 保护返回值不为 nil
 	if userConns == nil {
 		userConns = []core.ActiveConnection{}
 	}
@@ -582,7 +482,7 @@ func GetActiveConnections(username string) *ResponseBody {
 	return &responseBody
 }
 
-// KillActiveConnection 强行切断用户的某个活跃会话
+// KillActiveConnection 寮鸿鍒囨柇鐢ㄦ埛鐨勬煇涓椿璺冧細璇?
 func KillActiveConnection(clientIP string, clientPort string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -592,11 +492,11 @@ func KillActiveConnection(clientIP string, clientPort string) *ResponseBody {
 		return &responseBody
 	}
 
-	// 1. 尝试使用 ss -K 直接断开（如果内核支持，这是最快的方式）
+	// 1. 灏濊瘯浣跨敤 ss -K 鐩存帴鏂紑锛堝鏋滃唴鏍告敮鎸侊紝杩欐槸鏈€蹇殑鏂瑰紡锛?
 	cmdStr := fmt.Sprintf("ss -K state established dst %s dport = :%s", clientIP, clientPort)
 	exec.Command("bash", "-c", cmdStr).Run()
 
-	// 2. 对于不支持 CONFIG_INET_DIAG_DESTROY 的内核，使用 iptables + conntrack 强制断流
+	// 2. 瀵逛簬涓嶆敮鎸?CONFIG_INET_DIAG_DESTROY 鐨勫唴鏍革紝浣跨敤 iptables + conntrack 寮哄埗鏂祦
 	inputRule := fmt.Sprintf("/usr/sbin/iptables -I INPUT -p tcp -s %s --sport %s -j REJECT --reject-with tcp-reset", clientIP, clientPort)
 	outputRule := fmt.Sprintf("/usr/sbin/iptables -I OUTPUT -p tcp -d %s --dport %s -j REJECT --reject-with tcp-reset", clientIP, clientPort)
 	conntrackCmd := fmt.Sprintf("/usr/sbin/conntrack -D -p tcp -s %s --sport %s", clientIP, clientPort)
@@ -605,7 +505,7 @@ func KillActiveConnection(clientIP string, clientPort string) *ResponseBody {
 	exec.Command("bash", "-c", outputRule).Run()
 	exec.Command("bash", "-c", conntrackCmd).Run()
 
-	// 2秒后在后台自动清理 iptables 规则，避免影响新连接
+	// 2绉掑悗鍦ㄥ悗鍙拌嚜鍔ㄦ竻鐞?iptables 瑙勫垯锛岄伩鍏嶅奖鍝嶆柊杩炴帴
 	go func() {
 		time.Sleep(2 * time.Second)
 		cleanInput := fmt.Sprintf("/usr/sbin/iptables -D INPUT -p tcp -s %s --sport %s -j REJECT --reject-with tcp-reset", clientIP, clientPort)
@@ -614,7 +514,7 @@ func KillActiveConnection(clientIP string, clientPort string) *ResponseBody {
 		exec.Command("bash", "-c", cleanOutput).Run()
 	}()
 
-	// 成功后，从内存 map 中删除
+	// 鎴愬姛鍚庯紝浠庡唴瀛?map 涓垹闄?
 	core.ActiveConnsMu.Lock()
 	delete(core.ActiveConns, clientIP+":"+clientPort)
 	core.ActiveConnsMu.Unlock()
@@ -622,7 +522,7 @@ func KillActiveConnection(clientIP string, clientPort string) *ResponseBody {
 	return &responseBody
 }
 
-// KillConnectionsByIP 强行切断某个 IP 的所有活跃会话（无需端口，直接枚举 ss 当前所有连接）
+// KillConnectionsByIP 寮鸿鍒囨柇鏌愪釜 IP 鐨勬墍鏈夋椿璺冧細璇濓紙鏃犻渶绔彛锛岀洿鎺ユ灇涓?ss 褰撳墠鎵€鏈夎繛鎺ワ級
 func KillConnectionsByIP(clientIP string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -632,7 +532,7 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 		return &responseBody
 	}
 
-	// 1. 通过 ss 枚举该 IP 的所有活跃端口
+	// 1. 閫氳繃 ss 鏋氫妇璇?IP 鐨勬墍鏈夋椿璺冪鍙?
 	_, trojanPort := trojan.GetDomainAndPort()
 	cmdStr := fmt.Sprintf("ss -t -H -a sport = :%d dst %s", trojanPort, clientIP)
 	out, _ := exec.Command("bash", "-c", cmdStr).CombinedOutput()
@@ -654,11 +554,11 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 			continue
 		}
 
-		// ss -K 断开单个连接（带端口）
+		// ss -K 鏂紑鍗曚釜杩炴帴锛堝甫绔彛锛?
 		ssKill := fmt.Sprintf("ss -K state established dst %s dport = :%s", clientIP, portStr)
 		exec.Command("bash", "-c", ssKill).Run()
 
-		// iptables 方式兜底
+		// iptables 鏂瑰紡鍏滃簳
 		inputRule := fmt.Sprintf("/usr/sbin/iptables -I INPUT -p tcp -s %s --sport %s -j REJECT --reject-with tcp-reset", clientIP, portStr)
 		outputRule := fmt.Sprintf("/usr/sbin/iptables -I OUTPUT -p tcp -d %s --dport %s -j REJECT --reject-with tcp-reset", clientIP, portStr)
 		conntrackCmd := fmt.Sprintf("/usr/sbin/conntrack -D -p tcp -s %s --sport %s", clientIP, portStr)
@@ -666,7 +566,7 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 		exec.Command("bash", "-c", outputRule).Run()
 		exec.Command("bash", "-c", conntrackCmd).Run()
 
-		// 2 秒后清理 iptables 规则
+		// 2 绉掑悗娓呯悊 iptables 瑙勫垯
 		pStr := portStr
 		go func() {
 			time.Sleep(2 * time.Second)
@@ -676,7 +576,7 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 			exec.Command("bash", "-c", cleanOut).Run()
 		}()
 
-		// 从内存 map 中删除
+		// 浠庡唴瀛?map 涓垹闄?
 		ipPort := clientIP + ":" + portStr
 		core.ActiveConnsMu.Lock()
 		delete(core.ActiveConns, ipPort)
@@ -685,7 +585,7 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 		killedCount++
 	}
 
-	// 如果 ss 没找到端口（持久连接但无子隧道），fallback：直接按 IP 拒绝所有流量
+	// 濡傛灉 ss 娌℃壘鍒扮鍙ｏ紙鎸佷箙杩炴帴浣嗘棤瀛愰毀閬擄級锛宖allback锛氱洿鎺ユ寜 IP 鎷掔粷鎵€鏈夋祦閲?
 	if killedCount == 0 {
 		inputRule := fmt.Sprintf("/usr/sbin/iptables -I INPUT -p tcp -s %s -j REJECT --reject-with tcp-reset", clientIP)
 		outputRule := fmt.Sprintf("/usr/sbin/iptables -I OUTPUT -p tcp -d %s -j REJECT --reject-with tcp-reset", clientIP)
@@ -702,14 +602,14 @@ func KillConnectionsByIP(clientIP string) *ResponseBody {
 			exec.Command("bash", "-c", cleanIn).Run()
 			exec.Command("bash", "-c", cleanOut).Run()
 		}()
-		killedCount = 1 // 表示已执行断流操作
+		killedCount = 1 // 琛ㄧず宸叉墽琛屾柇娴佹搷浣?
 	}
 
 	responseBody.Data = map[string]interface{}{"killed": killedCount}
 	return &responseBody
 }
 
-// GetUserTrafficHistory 获取用户最近 30 天的每日流量数据
+// GetUserTrafficHistory 鑾峰彇鐢ㄦ埛鏈€杩?30 澶╃殑姣忔棩娴侀噺鏁版嵁
 func GetUserTrafficHistory(username string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -729,7 +629,7 @@ func GetUserTrafficHistory(username string) *ResponseBody {
 	return &responseBody
 }
 
-// GetUserSubLogs 获取订阅审计日志和常用客户端占比
+// GetUserSubLogs 鑾峰彇璁㈤槄瀹¤鏃ュ織鍜屽父鐢ㄥ鎴风鍗犳瘮
 func GetUserSubLogs(username string) *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
@@ -765,7 +665,7 @@ func GetUserSubLogs(username string) *ResponseBody {
 
 	var suspectAlert bool
 	var suspectCount int
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db != nil {
 		err := db.QueryRow(`
 			SELECT COUNT(DISTINCT client_ip) FROM user_sub_logs 
@@ -774,7 +674,6 @@ func GetUserSubLogs(username string) *ResponseBody {
 		if err == nil && suspectCount >= 3 {
 			suspectAlert = true
 		}
-		db.Close()
 	}
 
 	if logs == nil {
@@ -790,99 +689,6 @@ func GetUserSubLogs(username string) *ResponseBody {
 	return &responseBody
 }
 
-// GetUserDomainStats 获取域名偏好分类与合规评分
-func GetUserDomainStats(username string) *ResponseBody {
-	responseBody := ResponseBody{Msg: "success"}
-	defer TimeCost(time.Now(), &responseBody)
-
-	mysql := core.GetMysql()
-	domains, err := mysql.GetUserTopDomains(username, 100)
-	if err != nil {
-		domains = []core.UserDomain{}
-	}
-
-	categories := map[string]int{
-		"Video":   0,
-		"Social":  0,
-		"Tech":    0,
-		"Abuse":   0,
-		"Search":  0,
-	}
-
-	videoKeywords := []string{"youtube", "netflix", "twitch", "bilibili", "tiktok", "vimeo", "hulu", "disney"}
-	socialKeywords := []string{"telegram", "tg.me", "twitter", "t.co", "facebook", "instagram", "whatsapp", "discord"}
-	techKeywords := []string{"github", "githubusercontent", "stackoverflow", "npmjs", "docker", "python", "golang", "microsoft", "google", "gpt", "openai"}
-	abuseKeywords := []string{"torrent", "tracker", "peer", "bittorrent", "utorrent", "opentracker", "announce", "magnet", "xunlei", "thunder", "qbittorrent"}
-
-	score := 100
-	abuseCount := 0
-
-	for _, d := range domains {
-		dName := strings.ToLower(d.Domain)
-		isMatched := false
-
-		for _, kw := range abuseKeywords {
-			if strings.Contains(dName, kw) {
-				categories["Abuse"] += d.VisitCount
-				abuseCount += d.VisitCount
-				isMatched = true
-				break
-			}
-		}
-
-		if isMatched {
-			continue
-		}
-
-		for _, kw := range videoKeywords {
-			if strings.Contains(dName, kw) {
-				categories["Video"] += d.VisitCount
-				isMatched = true
-				break
-			}
-		}
-		if isMatched {
-			continue
-		}
-
-		for _, kw := range socialKeywords {
-			if strings.Contains(dName, kw) {
-				categories["Social"] += d.VisitCount
-				isMatched = true
-				break
-			}
-		}
-		if isMatched {
-			continue
-		}
-
-		for _, kw := range techKeywords {
-			if strings.Contains(dName, kw) {
-				categories["Tech"] += d.VisitCount
-				isMatched = true
-				break
-			}
-		}
-		if isMatched {
-			continue
-		}
-
-		categories["Search"] += d.VisitCount
-	}
-
-	if abuseCount > 0 {
-		score = 100 - (abuseCount * 5)
-		if score < 10 {
-			score = 10
-		}
-	}
-
-	responseBody.Data = map[string]interface{}{
-		"categories": categories,
-		"score":      score,
-	}
-	return &responseBody
-}
 
 // IPBlacklistItem represents an item in the IP blacklist
 type IPBlacklistItem struct {
@@ -899,12 +705,11 @@ func GetIPBlacklist() *ResponseBody {
 	defer TimeCost(time.Now(), &responseBody)
 
 	mysql := core.GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		responseBody.Msg = "db error"
 		return &responseBody
 	}
-	defer db.Close()
 
 	rows, err := db.Query("SELECT id, ip, ban_type, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s'), DATE_FORMAT(expire_at, '%Y-%m-%d %H:%i:%s') FROM ip_blacklist ORDER BY id DESC")
 	if err != nil {
@@ -946,12 +751,11 @@ func BanIP(ip, duration string) *ResponseBody {
 	}
 
 	mysql := core.GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		responseBody.Msg = "db error"
 		return &responseBody
 	}
-	defer db.Close()
 
 	var expireAt *time.Time
 	now := time.Now()
@@ -1009,12 +813,11 @@ func UnbanIP(ip string) *ResponseBody {
 	}
 
 	mysql := core.GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		responseBody.Msg = "db error"
 		return &responseBody
 	}
-	defer db.Close()
 
 	// 1. Delete from DB
 	_, err := db.Exec("DELETE FROM ip_blacklist WHERE ip = ?", ip)
@@ -1029,212 +832,6 @@ func UnbanIP(ip string) *ResponseBody {
 		return &responseBody
 	}
 
-	return &responseBody
-}
-
-// UserAuditRecord 行为审计单条记录
-type UserAuditRecord struct {
-	Username       string `json:"username"`
-	Domain         string `json:"domain"`
-	MappedDomain   string `json:"mapped_domain"`
-	Category       string `json:"category"`
-	VisitCount     int    `json:"visit_count"`
-	LastVisitedAt  string `json:"last_visited_at"`
-	Date           string `json:"date"`
-}
-
-// GetUserAuditList 获取行为审计列表
-func GetUserAuditList(usernameParam, domainParam, categoryParam string, hideCDN bool, dateStart, dateEnd string, page, limit int) *ResponseBody {
-	responseBody := ResponseBody{Msg: "success"}
-	defer TimeCost(time.Now(), &responseBody)
-
-	mysql := core.GetMysql()
-	db := mysql.GetDB()
-	if db == nil {
-		responseBody.Msg = "db error"
-		return &responseBody
-	}
-	defer db.Close()
-
-	// 拼装 SQL 查询条件
-	whereClauses := []string{"1=1"}
-	var args []interface{}
-
-	if usernameParam != "" {
-		whereClauses = append(whereClauses, "username LIKE ?")
-		args = append(args, "%"+usernameParam+"%")
-	}
-	if domainParam != "" {
-		whereClauses = append(whereClauses, "domain LIKE ?")
-		args = append(args, "%"+domainParam+"%")
-	}
-	if dateStart != "" {
-		whereClauses = append(whereClauses, "date >= ?")
-		args = append(args, dateStart)
-	}
-	if dateEnd != "" {
-		whereClauses = append(whereClauses, "date <= ?")
-		args = append(args, dateEnd)
-	}
-
-	// 1. 查询所有符合基础条件的数据并在内存中清洗过滤（因为分类和静态 CDN 状态是动态判定的）
-	querySql := "SELECT username, domain, date, visit_count, last_visited_at FROM user_domains_daily WHERE " + 
-		strings.Join(whereClauses, " AND ") + " ORDER BY last_visited_at DESC LIMIT 5000"
-	
-	rows, err := db.Query(querySql, args...)
-	if err != nil {
-		responseBody.Msg = err.Error()
-		return &responseBody
-	}
-	defer rows.Close()
-
-	var allRecords []UserAuditRecord
-	for rows.Next() {
-		var r UserAuditRecord
-		var lastVisited string
-		if err := rows.Scan(&r.Username, &r.Domain, &r.Date, &r.VisitCount, &lastVisited); err == nil {
-			r.Username = sanitizeString(r.Username)
-			r.Domain = sanitizeString(r.Domain)
-			r.LastVisitedAt = lastVisited
-			
-			// 动态映射和分类
-			info := core.GetDomainAuditInfo(r.Domain)
-			r.MappedDomain = info.MappedDomain
-			r.Category = info.Category
-
-			// 过滤静态 CDN
-			if hideCDN && info.IsStaticCDN {
-				continue
-			}
-
-			// 过滤类别
-			if categoryParam != "" && r.Category != categoryParam {
-				continue
-			}
-
-			allRecords = append(allRecords, r)
-		}
-	}
-
-	// 2. 分页处理
-	total := len(allRecords)
-	startIndex := (page - 1) * limit
-	if startIndex < 0 {
-		startIndex = 0
-	}
-	endIndex := startIndex + limit
-	if endIndex > total {
-		endIndex = total
-	}
-
-	var pagedRecords []UserAuditRecord
-	if startIndex < total {
-		pagedRecords = allRecords[startIndex:endIndex]
-	} else {
-		pagedRecords = []UserAuditRecord{}
-	}
-
-	responseBody.Data = map[string]interface{}{
-		"total":   total,
-		"records": pagedRecords,
-	}
-	return &responseBody
-}
-
-// DomainUserRecord 某个域名的用户访问统计
-type DomainUserRecord struct {
-	Username       string `json:"username"`
-	VisitCount     int    `json:"visit_count"`
-	LastVisitedAt  string `json:"last_visited_at"`
-}
-
-// GetDomainUsersList 获取访问某个特定域名的用户排行
-func GetDomainUsersList(domainQuery string, dateStart, dateEnd string) *ResponseBody {
-	responseBody := ResponseBody{Msg: "success"}
-	defer TimeCost(time.Now(), &responseBody)
-
-	mysql := core.GetMysql()
-	db := mysql.GetDB()
-	if db == nil {
-		responseBody.Msg = "db error"
-		return &responseBody
-	}
-	defer db.Close()
-
-	whereClauses := []string{"1=1"}
-	var args []interface{}
-
-	if dateStart != "" {
-		whereClauses = append(whereClauses, "date >= ?")
-		args = append(args, dateStart)
-	}
-	if dateEnd != "" {
-		whereClauses = append(whereClauses, "date <= ?")
-		args = append(args, dateEnd)
-	}
-
-	querySql := "SELECT username, domain, visit_count, last_visited_at FROM user_domains_daily WHERE " + 
-		strings.Join(whereClauses, " AND ") + " ORDER BY last_visited_at DESC LIMIT 5000"
-	
-	rows, err := db.Query(querySql, args...)
-	if err != nil {
-		responseBody.Msg = err.Error()
-		return &responseBody
-	}
-	defer rows.Close()
-
-	// 聚合用户数据
-	userMap := make(map[string]*DomainUserRecord)
-	domainQueryLower := strings.ToLower(domainQuery)
-
-	for rows.Next() {
-		var username, domain string
-		var count int
-		var lastVisited string
-		if err := rows.Scan(&username, &domain, &count, &lastVisited); err == nil {
-			username = sanitizeString(username)
-			domain = sanitizeString(domain)
-			info := core.GetDomainAuditInfo(domain)
-			
-			// 匹配：当原始域名包含查询字符串，或者映射主品牌名称包含查询字符串时匹配
-			match := strings.Contains(strings.ToLower(domain), domainQueryLower) || 
-				strings.Contains(strings.ToLower(info.MappedDomain), domainQueryLower)
-			
-			if !match {
-				continue
-			}
-
-			lastVisitedStr := lastVisited
-			if record, exists := userMap[username]; exists {
-				record.VisitCount += count
-				if lastVisitedStr > record.LastVisitedAt {
-					record.LastVisitedAt = lastVisitedStr
-				}
-			} else {
-				userMap[username] = &DomainUserRecord{
-					Username:      username,
-					VisitCount:    count,
-					LastVisitedAt: lastVisitedStr,
-				}
-			}
-		}
-	}
-
-	var records []DomainUserRecord
-	for _, r := range userMap {
-		records = append(records, *r)
-	}
-
-	// 排序：按访问次数降序
-	for i := 0; i < len(records); i++ {
-		for j := i + 1; j < len(records); j++ {
-			if records[i].VisitCount < records[j].VisitCount {
-				records[i], records[j] = records[j], records[i]
-			}
-		}
-	}
-
-	responseBody.Data = records
 	return &responseBody
 }
 

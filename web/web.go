@@ -2,16 +2,19 @@ package web
 
 import (
 	"embed"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"trojan/core"
 	"trojan/util"
 	"trojan/web/controller"
+	"trojan/web/sub"
 
 	"github.com/gin-contrib/gzip"
 	"github.com/gin-gonic/gin"
@@ -109,27 +112,6 @@ func userRouter(router *gin.Engine) {
 		user.GET("/sub-logs", func(c *gin.Context) {
 			username := c.Query("username")
 			c.JSON(200, controller.GetUserSubLogs(username))
-		})
-		user.GET("/domain-stats", func(c *gin.Context) {
-			username := c.Query("username")
-			c.JSON(200, controller.GetUserDomainStats(username))
-		})
-		user.GET("/audit/list", func(c *gin.Context) {
-			username := c.Query("username")
-			domain := c.Query("domain")
-			category := c.Query("category")
-			hideCDN := c.Query("hide_cdn") == "true"
-			dateStart := c.Query("date_start")
-			dateEnd := c.Query("date_end")
-			page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
-			limit, _ := strconv.Atoi(c.DefaultQuery("limit", "10"))
-			c.JSON(200, controller.GetUserAuditList(username, domain, category, hideCDN, dateStart, dateEnd, page, limit))
-		})
-		user.GET("/audit/domain-users", func(c *gin.Context) {
-			domain := c.Query("domain")
-			dateStart := c.Query("date_start")
-			dateEnd := c.Query("date_end")
-			c.JSON(200, controller.GetDomainUsersList(domain, dateStart, dateEnd))
 		})
 	}
 }
@@ -257,6 +239,55 @@ func commonRouter(router *gin.Engine) {
 		common.POST("/applyCert", func(c *gin.Context) {
 			c.JSON(200, controller.ApplyCert())
 		})
+		common.GET("/subConfig", func(c *gin.Context) {
+			c.JSON(200, controller.GetSubConfig())
+		})
+		common.POST("/subConfig", func(c *gin.Context) {
+			var cfg sub.SubConfig
+			if strings.Contains(c.ContentType(), "application/json") {
+				if err := c.ShouldBindJSON(&cfg); err != nil {
+					c.JSON(200, controller.ResponseBody{Msg: "参数格式错误: " + err.Error()})
+					return
+				}
+			} else {
+				cfg = sub.DefaultSubConfig()
+				if tpl := c.PostForm("template"); tpl != "" {
+					cfg.Template = tpl
+				}
+				if udp := c.PostForm("udp"); udp != "" {
+					cfg.UDP = udp == "true" || udp == "1"
+				}
+				if scv := c.PostForm("skip_cert_verify"); scv != "" {
+					cfg.SkipCertVerify = scv == "true" || scv == "1"
+				}
+				cfg.GithubProxy = c.PostForm("github_proxy")
+			}
+			c.JSON(200, controller.SetSubConfig(cfg))
+		})
+		common.POST("/subSync", func(c *gin.Context) {
+			c.JSON(200, controller.SyncSubRules())
+		})
+		common.GET("/subDomains", func(c *gin.Context) {
+			c.JSON(200, controller.GetSubDomains())
+		})
+		common.POST("/subDomains", func(c *gin.Context) {
+			var domains []sub.ExtraDomain
+			if strings.Contains(c.ContentType(), "application/json") {
+				if err := c.ShouldBindJSON(&domains); err != nil {
+					c.JSON(200, controller.ResponseBody{Msg: "参数格式错误: " + err.Error()})
+					return
+				}
+			} else {
+				raw := c.PostForm("domains")
+				if raw != "" {
+					if err := json.Unmarshal([]byte(raw), &domains); err != nil {
+						c.JSON(200, controller.ResponseBody{Msg: "domains JSON 解析失败: " + err.Error()})
+						return
+					}
+				}
+			}
+			c.JSON(200, controller.SetSubDomains(domains))
+		})
 	}
 }
 
@@ -278,6 +309,7 @@ func noTokenRouter(router *gin.Engine) {
 
 // Start web启动入口
 func Start(host string, port, timeout int, isSSL bool) {
+	gin.SetMode(gin.ReleaseMode)
 	router := gin.Default()
 	router.SetTrustedProxies(nil)
 	router.Use(gzip.Gzip(gzip.DefaultCompression))
@@ -300,6 +332,7 @@ func Start(host string, port, timeout int, isSSL bool) {
 	go func() {
 		<-quit
 		core.CloseDB()
+		core.GetMysql().ClosePool()
 		os.Exit(0)
 	}()
 
