@@ -142,11 +142,10 @@ func UnblockIP(ip string) error {
 // SyncBlacklist restores all active IP blocks from MySQL to the firewall on startup
 func SyncBlacklist() {
 	mysql := GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return
 	}
-	defer db.Close()
 
 	rows, err := db.Query("SELECT ip FROM ip_blacklist WHERE expire_at IS NULL OR expire_at > NOW()")
 	if err != nil {
@@ -171,11 +170,10 @@ func SyncBlacklist() {
 // CleanExpiredBlacklist checks for expired IP bans, unbans them in the firewall, and removes them from MySQL
 func CleanExpiredBlacklist() {
 	mysql := GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return
 	}
-	defer db.Close()
 
 	rows, err := db.Query("SELECT ip FROM ip_blacklist WHERE expire_at IS NOT NULL AND expire_at <= NOW()")
 	if err != nil {

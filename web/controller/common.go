@@ -13,6 +13,7 @@ import (
 	netpkg "net"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 	"trojan/asset"
 	"trojan/core"
@@ -165,15 +166,15 @@ func CollectTask() {
 	}
 	si = &speedInfo{}
 	lastWriteTime = time.Now()
-	c.AddFunc("@every 2s", func() {
+	c.AddFunc("@every 5s", func() {
 		result, _ := net.IOCounters(true)
 		recvCount, sentCount = 0, 0
 		for _, k := range result {
 			recvCount = recvCount + k.BytesRecv
 			sentCount = sentCount + k.BytesSent
 		}
-		si.Up = (sentCount - lastSentCount) / 2
-		si.Down = (recvCount - lastRecvCount) / 2
+		si.Up = (sentCount - lastSentCount) / 5
+		si.Down = (recvCount - lastRecvCount) / 5
 
 		// 流量统计累计并定期写入 leveldb
 		upDiff := sentCount - lastSentCount
@@ -181,7 +182,7 @@ func CollectTask() {
 		tempUp += upDiff
 		tempDown += downDiff
 
-		if time.Since(lastWriteTime) >= 10*time.Second {
+		if time.Since(lastWriteTime) >= 60*time.Second {
 			todayStr := time.Now().Format("2006-01-02")
 			key := "traffic_day_" + todayStr
 			existing, _ := core.GetValue(key)
@@ -306,10 +307,25 @@ func TrafficHistory(historyType string) *ResponseBody {
 	return &responseBody
 }
 
-// ServerInfo 获取服务器信息
+var (
+	serverInfoCacheMu   sync.Mutex
+	serverInfoCache     interface{}
+	serverInfoCacheTime time.Time
+)
+
+// ServerInfo 获取服务器信息（带 5 秒缓存，减少系统调用与 DB 压力）
 func ServerInfo() *ResponseBody {
 	responseBody := ResponseBody{Msg: "success"}
 	defer TimeCost(time.Now(), &responseBody)
+
+	serverInfoCacheMu.Lock()
+	if serverInfoCache != nil && time.Since(serverInfoCacheTime) < 5*time.Second {
+		responseBody.Data = serverInfoCache
+		serverInfoCacheMu.Unlock()
+		return &responseBody
+	}
+	serverInfoCacheMu.Unlock()
+
 	cpuPercent, _ := cpu.Percent(0, false)
 	vmInfo, _ := mem.VirtualMemory()
 	smInfo, _ := mem.SwapMemory()
@@ -331,7 +347,7 @@ func ServerInfo() *ResponseBody {
 	}
 	quota, _ := strconv.ParseInt(quotaStr, 10, 64)
 
-	responseBody.Data = map[string]interface{}{
+	data := map[string]interface{}{
 		"cpu":               cpuPercent,
 		"memory":            vmInfo,
 		"swap":              smInfo,
@@ -343,6 +359,13 @@ func ServerInfo() *ResponseBody {
 		"serverUsedTraffic": totalUsed,
 		"top10Users":        topUsers,
 	}
+
+	serverInfoCacheMu.Lock()
+	serverInfoCache = data
+	serverInfoCacheTime = time.Now()
+	serverInfoCacheMu.Unlock()
+
+	responseBody.Data = data
 	return &responseBody
 }
 

@@ -20,12 +20,7 @@ var (
 	tgRegex = regexp.MustCompile(`user\s+([0-9a-fA-F]{56})\s+from\s+([0-9a-fA-F\.\:\[\]]+):(\d+)\s+tunneling to\s+(\S+):(\d+)`)
 )
 
-// ipBuffer 和 domainBuffer 用于批量聚合写入，避免每条日志都触发一次 MySQL 连接
-type domainKey struct {
-	Username string
-	Domain   string
-}
-
+// ipBuffer 用于批量聚合写入，避免每条日志都触发一次 MySQL 连接
 type ActiveConnection struct {
 	Username    string    `json:"username"`
 	ClientIP    string    `json:"client_ip"`
@@ -38,10 +33,6 @@ var (
 	ipBufferMu sync.Mutex
 	// ipBuffer: key = "username|ip", value = true (去重即可)
 	ipBuffer = make(map[string]bool)
-
-	domainBufferMu sync.Mutex
-	// domainBuffer: key = domainKey, value = 本轮累计的访问次数
-	domainBuffer = make(map[domainKey]int)
 
 	ActiveConnsMu sync.RWMutex
 	ActiveConns   = make(map[string]*ActiveConnection) // key = clientIP:clientPort
@@ -57,28 +48,11 @@ func getActiveService() string {
 	return "trojan"
 }
 
-// cleanDomain 清理并验证域名，过滤掉纯 IP 访问，移除 www. 前缀
-func cleanDomain(host string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	// 去除中括号（如果是 IPv6 格式）
-	host = strings.Trim(host, "[]")
-	// 验证是否是纯 IP 地址
-	if net.ParseIP(host) != nil {
-		return ""
-	}
-	// 去掉 www. 前缀
-	if strings.HasPrefix(host, "www.") {
-		host = host[4:]
-	}
-	return host
-}
-
-// flushBuffers 将内存中聚合的 IP 和域名数据批量写入 MySQL，然后清空缓冲区
-// 这样无论日志流量多高，MySQL 写入频率固定为每 flushInterval 一次
+// flushBuffers 将内存中聚合的 IP 数据批量写入 MySQL，然后清空缓冲区
 func flushBuffers() {
 	mysql := GetMysql()
 
-	// 1. 刷新 IP 缓冲区
+	// 刷新 IP 缓冲区
 	ipBufferMu.Lock()
 	ipSnapshot := ipBuffer
 	ipBuffer = make(map[string]bool)
@@ -93,25 +67,19 @@ func flushBuffers() {
 		}
 	}
 
-	// 2. 刷新域名缓冲区
-	domainBufferMu.Lock()
-	domainSnapshot := domainBuffer
-	domainBuffer = make(map[domainKey]int)
-	domainBufferMu.Unlock()
-
-	dateToday := time.Now().Format("2006-01-02")
-	for dk, count := range domainSnapshot {
-		if err := mysql.SaveUserDomainBatch(dk.Username, dk.Domain, count); err != nil {
-			fmt.Printf("[Daemon] Error flushing domain %s->%s: %v\n", dk.Username, dk.Domain, err)
-		}
-		if err := mysql.SaveUserDomainDailyBatch(dk.Username, dk.Domain, count, dateToday); err != nil {
-			fmt.Printf("[Daemon] Error flushing daily domain %s->%s: %v\n", dk.Username, dk.Domain, err)
-		}
+	if len(ipSnapshot) > 0 {
+		fmt.Printf("[Daemon] Flushed %d IPs to DB\n", len(ipSnapshot))
 	}
 
-	if len(ipSnapshot) > 0 || len(domainSnapshot) > 0 {
-		fmt.Printf("[Daemon] Flushed %d IPs, %d domains to DB\n", len(ipSnapshot), len(domainSnapshot))
+	// 清理超过 2 分钟未活跃的连接，防止内存无限增长并保持在线状态准确
+	ActiveConnsMu.Lock()
+	cutoff := time.Now().Add(-2 * time.Minute)
+	for k, conn := range ActiveConns {
+		if conn.ConnectedAt.Before(cutoff) {
+			delete(ActiveConns, k)
+		}
 	}
+	ActiveConnsMu.Unlock()
 }
 
 // StartDaemon 启动日志监听守护进程
@@ -122,7 +90,7 @@ func StartDaemon() {
 	// 恢复已有的黑名单规则到防火墙，并启动定时清理过期黑名单
 	SyncBlacklist()
 	go func() {
-		ticker := time.NewTicker(60 * time.Second)
+		ticker := time.NewTicker(10 * time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {
 			CleanExpiredBlacklist()
@@ -156,6 +124,7 @@ func StartDaemon() {
 			}
 
 			scanner := bufio.NewScanner(stdout)
+			scanner.Buffer(make([]byte, 1*1024*1024), 1*1024*1024)
 
 			for scanner.Scan() {
 				line := scanner.Text()
@@ -166,7 +135,7 @@ func StartDaemon() {
 					port := authMatches[2]
 					username := authMatches[3]
 
-					if net.ParseIP(ip) != nil {
+					if net.ParseIP(ip) != nil && ip != "127.0.0.1" && ip != "::1" {
 						ipBufferMu.Lock()
 						ipBuffer[username+"|"+ip] = true
 						ipBufferMu.Unlock()
@@ -177,18 +146,11 @@ func StartDaemon() {
 					}
 				}
 
-				// 2. 匹配访问的目标网站/域名 → 写入内存缓冲区（聚合计数）
+				// 2. 匹配访问的目标连接 → 更新活跃连接表
 				if connMatches := connectRegex.FindStringSubmatch(line); len(connMatches) > 3 {
 					username := connMatches[1]
 					targetHost := connMatches[2]
 					targetPort := connMatches[3]
-
-					domain := cleanDomain(targetHost)
-					if domain != "" {
-						domainBufferMu.Lock()
-						domainBuffer[domainKey{Username: username, Domain: domain}]++
-						domainBufferMu.Unlock()
-					}
 
 					ActiveConnsMu.Lock()
 					if ipPort, ok := lastAuthIP[username]; ok {
@@ -206,7 +168,7 @@ func StartDaemon() {
 					ActiveConnsMu.Unlock()
 				}
 
-				// 3. 匹配 Trojan-Go 日志连入与访问目标 → 写入内存缓冲区
+				// 3. 匹配 Trojan-Go 日志连入与访问目标 → 更新活跃连接表
 				if tgMatches := tgRegex.FindStringSubmatch(line); len(tgMatches) > 5 {
 					hash := tgMatches[1]
 					ip := strings.Trim(tgMatches[2], "[]")
@@ -216,17 +178,10 @@ func StartDaemon() {
 
 					username := getUsernameByHash(hash)
 					if username != "" {
-						if net.ParseIP(ip) != nil {
+						if net.ParseIP(ip) != nil && ip != "127.0.0.1" && ip != "::1" {
 							ipBufferMu.Lock()
 							ipBuffer[username+"|"+ip] = true
 							ipBufferMu.Unlock()
-						}
-
-						domain := cleanDomain(targetHost)
-						if domain != "" {
-							domainBufferMu.Lock()
-							domainBuffer[domainKey{Username: username, Domain: domain}]++
-							domainBufferMu.Unlock()
 						}
 
 						ActiveConnsMu.Lock()
@@ -252,38 +207,51 @@ func StartDaemon() {
 	}()
 }
 
+type userCacheEntry struct {
+	username string
+	expireAt time.Time
+}
+
 var (
 	userCacheMu sync.RWMutex
-	userCache   = make(map[string]string) // hash -> username
+	userCache   = make(map[string]userCacheEntry) // hash -> userCacheEntry
 )
 
-// getUsernameByHash 根据密码 SHA224 密文哈希反查用户名（使用内存缓存防止频繁查询数据库）
+// ClearUserCache 清空用户哈希缓存（在用户增删改后调用）
+func ClearUserCache() {
+	userCacheMu.Lock()
+	userCache = make(map[string]userCacheEntry)
+	userCacheMu.Unlock()
+}
+
+// getUsernameByHash 根据密码 SHA224 密文哈希反查用户名（使用带 5 分钟 TTL 的内存缓存）
 func getUsernameByHash(hash string) string {
+	now := time.Now()
 	userCacheMu.RLock()
-	username, exists := userCache[hash]
+	entry, exists := userCache[hash]
 	userCacheMu.RUnlock()
-	if exists {
-		return username
+	if exists && now.Before(entry.expireAt) {
+		return entry.username
 	}
 
 	mysql := GetMysql()
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return ""
 	}
-	defer db.Close()
 
+	var username string
 	err := db.QueryRow("SELECT username FROM users WHERE password = ?", hash).Scan(&username)
 	if err != nil {
 		// 缓存空白结果，防止频繁的无效查询（缓存击穿保护）
 		userCacheMu.Lock()
-		userCache[hash] = ""
+		userCache[hash] = userCacheEntry{username: "", expireAt: now.Add(5 * time.Minute)}
 		userCacheMu.Unlock()
 		return ""
 	}
 
 	userCacheMu.Lock()
-	userCache[hash] = username
+	userCache[hash] = userCacheEntry{username: username, expireAt: now.Add(5 * time.Minute)}
 	userCacheMu.Unlock()
 	return username
 }

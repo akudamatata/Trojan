@@ -8,6 +8,7 @@ import (
 	mysqlDriver "github.com/go-sql-driver/mysql"
 	"io"
 	"log"
+	"sync"
 	"time"
 
 	"strconv"
@@ -88,29 +89,6 @@ var AlterUserIpsGeoSql = []string{
 	"ALTER TABLE user_ips ADD COLUMN isp VARCHAR(128) NOT NULL DEFAULT ''",
 }
 
-var CreateUserDomainsTableSql = `
-CREATE TABLE IF NOT EXISTS user_domains (
-    username VARCHAR(64) NOT NULL,
-    domain VARCHAR(255) NOT NULL,
-    visit_count INT NOT NULL DEFAULT 1,
-    last_visited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (username, domain)
-) DEFAULT CHARSET=utf8mb4;
-`
-
-var CreateUserDomainsDailyTableSql = `
-CREATE TABLE IF NOT EXISTS user_domains_daily (
-    username VARCHAR(64) NOT NULL,
-    domain VARCHAR(255) NOT NULL,
-    date DATE NOT NULL,
-    visit_count INT NOT NULL DEFAULT 1,
-    last_visited_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-    PRIMARY KEY (username, domain, date),
-    INDEX idx_date (date),
-    INDEX idx_domain (domain)
-) DEFAULT CHARSET=utf8mb4;
-`
-
 var CreateUserTrafficDailyTableSql = `
 CREATE TABLE IF NOT EXISTS user_traffic_daily (
     username VARCHAR(64) NOT NULL,
@@ -150,7 +128,12 @@ CREATE TABLE IF NOT EXISTS ip_blacklist (
 ) DEFAULT CHARSET=utf8mb4;
 `
 
-// GetDB 获取mysql数据库连接
+var (
+	dbPool   *sql.DB
+	dbPoolMu sync.Mutex
+)
+
+// GetDB 获取mysql数据库连接（临时连接，调用方需负责 Close）
 func (mysql *Mysql) GetDB() *sql.DB {
 	// 屏蔽mysql驱动包 of 日志输出
 	mysqlDriver.SetLogger(log.New(io.Discard, "", 0))
@@ -161,6 +144,37 @@ func (mysql *Mysql) GetDB() *sql.DB {
 		return nil
 	}
 	return db
+}
+
+// GetPool 获取全局复用的 mysql 连接池（调用方不要 Close）
+func (mysql *Mysql) GetPool() *sql.DB {
+	dbPoolMu.Lock()
+	defer dbPoolMu.Unlock()
+	if dbPool != nil {
+		return dbPool
+	}
+	mysqlDriver.SetLogger(log.New(io.Discard, "", 0))
+	conn := fmt.Sprintf("%s:%s@tcp(%s:%d)/%s", mysql.Username, mysql.Password, mysql.ServerAddr, mysql.ServerPort, mysql.Database)
+	db, err := sql.Open("mysql", conn)
+	if err != nil {
+		fmt.Println(err.Error())
+		return nil
+	}
+	db.SetMaxOpenConns(10)
+	db.SetMaxIdleConns(5)
+	db.SetConnMaxLifetime(5 * time.Minute)
+	dbPool = db
+	return dbPool
+}
+
+// ClosePool 关闭全局 mysql 连接池
+func (mysql *Mysql) ClosePool() {
+	dbPoolMu.Lock()
+	defer dbPoolMu.Unlock()
+	if dbPool != nil {
+		dbPool.Close()
+		dbPool = nil
+	}
 }
 
 // CreateTable 不存在trojan user表则自动创建
@@ -180,12 +194,6 @@ func (mysql *Mysql) CreateTable() {
 	for _, alterSql := range AlterUserIpsGeoSql {
 		db.Exec(alterSql)
 	}
-	if _, err := db.Exec(CreateUserDomainsTableSql); err != nil {
-		fmt.Println("CreateUserDomainsTableSql error:", err)
-	}
-	if _, err := db.Exec(CreateUserDomainsDailyTableSql); err != nil {
-		fmt.Println("CreateUserDomainsDailyTableSql error:", err)
-	}
 	if _, err := db.Exec(CreateUserTrafficDailyTableSql); err != nil {
 		fmt.Println("CreateUserTrafficDailyTableSql error:", err)
 	}
@@ -194,18 +202,6 @@ func (mysql *Mysql) CreateTable() {
 	}
 	if _, err := db.Exec(CreateIPBlacklistTableSql); err != nil {
 		fmt.Println("CreateIPBlacklistTableSql error:", err)
-	}
-
-	// 迁移存量历史数据
-	var count int
-	err := db.QueryRow("SELECT COUNT(*) FROM user_domains_daily").Scan(&count)
-	if err == nil && count == 0 {
-		fmt.Println("Migrating historical domain data from user_domains to user_domains_daily...")
-		_, _ = db.Exec(`
-			INSERT INTO user_domains_daily (username, domain, date, visit_count, last_visited_at)
-			SELECT username, domain, DATE(last_visited_at), visit_count, last_visited_at
-			FROM user_domains
-		`)
 	}
 }
 
@@ -267,11 +263,10 @@ func queryUser(db *sql.DB, sql string) (*User, error) {
 
 // CreateUser 创建Trojan用户
 func (mysql *Mysql) CreateUser(username string, base64Pass string, originPass string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	encryPass := sha256.Sum224([]byte(originPass))
 	if _, err := db.Exec(fmt.Sprintf("INSERT INTO users(username, password, passwordShow, quota) VALUES ('%s', '%x', '%s', -1);", username, encryPass, base64Pass)); err != nil {
 		fmt.Println(err)
@@ -282,11 +277,10 @@ func (mysql *Mysql) CreateUser(username string, base64Pass string, originPass st
 
 // UpdateUser 更新Trojan用户名和密码
 func (mysql *Mysql) UpdateUser(id uint, username string, base64Pass string, originPass string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	encryPass := sha256.Sum224([]byte(originPass))
 	if _, err := db.Exec(fmt.Sprintf("UPDATE users SET username='%s', password='%x', passwordShow='%s' WHERE id=%d;", username, encryPass, base64Pass, id)); err != nil {
 		fmt.Println(err)
@@ -297,11 +291,10 @@ func (mysql *Mysql) UpdateUser(id uint, username string, base64Pass string, orig
 
 // DeleteUser 删除用户
 func (mysql *Mysql) DeleteUser(id uint) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	if userList, err := mysql.GetData(strconv.Itoa(int(id))); err != nil {
 		return err
 	} else if userList != nil && len(userList) == 0 {
@@ -316,11 +309,10 @@ func (mysql *Mysql) DeleteUser(id uint) error {
 
 // MonthlyResetData 设置了过期时间的用户，每月定时清空使用流量
 func (mysql *Mysql) MonthlyResetData() error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	userList, err := queryUserList(db, "SELECT * FROM users WHERE useDays != 0 AND quota != 0")
 	if err != nil {
 		return err
@@ -344,11 +336,10 @@ func (mysql *Mysql) DailyCheckExpire() (bool, error) {
 	addDay, _ := time.ParseDuration("-24h")
 	yesterdayStr := now.Add(addDay).In(utc).Format("2006-01-02")
 	yesterday, _ := time.Parse("2006-01-02", yesterdayStr)
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return false, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	userList, err := queryUserList(db, "SELECT * FROM users WHERE quota != 0")
 	if err != nil {
 		return false, err
@@ -370,11 +361,10 @@ func (mysql *Mysql) DailyCheckExpire() (bool, error) {
 
 // CancelExpire 取消过期时间
 func (mysql *Mysql) CancelExpire(id uint) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	if _, err := db.Exec(fmt.Sprintf("UPDATE users SET useDays=0, expiryDate='' WHERE id=%d;", id)); err != nil {
 		fmt.Println(err)
 		return err
@@ -393,11 +383,10 @@ func (mysql *Mysql) SetExpire(id uint, useDays uint) error {
 	addDay, _ := time.ParseDuration(strconv.Itoa(int(24*useDays)) + "h")
 	expiryDate := now.Add(addDay).In(utc).Format("2006-01-02")
 
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	if _, err := db.Exec(fmt.Sprintf("UPDATE users SET useDays=%d, expiryDate='%s' WHERE id=%d;", useDays, expiryDate, id)); err != nil {
 		fmt.Println(err)
 		return err
@@ -407,11 +396,10 @@ func (mysql *Mysql) SetExpire(id uint, useDays uint) error {
 
 // SetQuota 限制流量
 func (mysql *Mysql) SetQuota(id uint, quota int) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	if _, err := db.Exec(fmt.Sprintf("UPDATE users SET quota=%d WHERE id=%d;", quota, id)); err != nil {
 		fmt.Println(err)
 		return err
@@ -421,11 +409,10 @@ func (mysql *Mysql) SetQuota(id uint, quota int) error {
 
 // CleanData 清空流量统计
 func (mysql *Mysql) CleanData(id uint) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	if _, err := db.Exec(fmt.Sprintf("UPDATE users SET download=0, upload=0 WHERE id=%d;", id)); err != nil {
 		fmt.Println(err)
 		return err
@@ -435,11 +422,10 @@ func (mysql *Mysql) CleanData(id uint) error {
 
 // CleanDataByName 清空指定用户名流量统计数据
 func (mysql *Mysql) CleanDataByName(usernames []string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	runSql := "UPDATE users SET download=0, upload=0 WHERE BINARY username in ("
 	for i, name := range usernames {
 		runSql = runSql + "'" + name + "'"
@@ -458,11 +444,10 @@ func (mysql *Mysql) CleanDataByName(usernames []string) error {
 
 // GetUserByName 通过用户名来获取用户
 func (mysql *Mysql) GetUserByName(name string) *User {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil
 	}
-	defer db.Close()
 	user, err := queryUser(db, fmt.Sprintf("SELECT * FROM users WHERE BINARY username='%s'", name))
 	if err != nil {
 		return nil
@@ -472,11 +457,10 @@ func (mysql *Mysql) GetUserByName(name string) *User {
 
 // GetUserByPass 通过密码来获取用户
 func (mysql *Mysql) GetUserByPass(pass string) *User {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil
 	}
-	defer db.Close()
 	user, err := queryUser(db, fmt.Sprintf("SELECT * FROM users WHERE BINARY passwordShow='%s'", pass))
 	if err != nil {
 		return nil
@@ -490,11 +474,10 @@ func (mysql *Mysql) PageList(curPage int, pageSize int) (*PageQuery, error) {
 		total int
 	)
 
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("连接mysql失败")
 	}
-	defer db.Close()
 	offset := (curPage - 1) * pageSize
 	querySQL := fmt.Sprintf("SELECT * FROM users LIMIT %d, %d", offset, pageSize)
 	userList, err := queryUserList(db, querySQL)
@@ -515,11 +498,10 @@ func (mysql *Mysql) PageList(curPage int, pageSize int) (*PageQuery, error) {
 // GetData 获取用户记录
 func (mysql *Mysql) GetData(ids ...string) ([]*User, error) {
 	querySQL := "SELECT * FROM users"
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("连接mysql失败")
 	}
-	defer db.Close()
 	if len(ids) > 0 {
 		querySQL = querySQL + " WHERE id in (" + strings.Join(ids, ",") + ")"
 	}
@@ -533,11 +515,10 @@ func (mysql *Mysql) GetData(ids ...string) ([]*User, error) {
 
 // GetTotalUsedTraffic 获取所有用户的已用总流量 (upload + download)
 func (mysql *Mysql) GetTotalUsedTraffic() (uint64, error) {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return 0, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	var total sql.NullInt64
 	err := db.QueryRow("SELECT SUM(upload + download) FROM users").Scan(&total)
 	if err != nil {
@@ -551,11 +532,10 @@ func (mysql *Mysql) GetTotalUsedTraffic() (uint64, error) {
 
 // GetTop10Users 获取流量排名前10的用户列表
 func (mysql *Mysql) GetTop10Users() ([]*User, error) {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	querySQL := "SELECT id, username, password, passwordShow, quota, download, upload, useDays, expiryDate FROM users ORDER BY (upload + download) DESC LIMIT 10"
 	userList, err := queryUserList(db, querySQL)
 	if err != nil {
@@ -573,19 +553,12 @@ type UserIPInfo struct {
 	ISP     string `json:"isp"`
 }
 
-// UserDomain 结构体，用于返回域名的访问数据
-type UserDomain struct {
-	Domain     string `json:"domain"`
-	VisitCount int    `json:"visit_count"`
-}
-
 // SaveUserIP 保存或更新用户的连入 IP (只保留最近30天)
 func (mysql *Mysql) SaveUserIP(username string, clientIP string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	_, err := db.Exec(`
 		INSERT INTO user_ips (username, client_ip, last_connected_at) 
 		VALUES (?, ?, NOW()) 
@@ -594,58 +567,12 @@ func (mysql *Mysql) SaveUserIP(username string, clientIP string) error {
 	return err
 }
 
-// SaveUserDomain 增加或更新用户域名的访问统计
-func (mysql *Mysql) SaveUserDomain(username string, domain string) error {
-	db := mysql.GetDB()
-	if db == nil {
-		return errors.New("can't connect mysql")
-	}
-	defer db.Close()
-	_, err := db.Exec(`
-		INSERT INTO user_domains (username, domain, visit_count, last_visited_at) 
-		VALUES (?, ?, 1, NOW()) 
-		ON DUPLICATE KEY UPDATE visit_count = visit_count + 1, last_visited_at = NOW()
-	`, username, domain)
-	return err
-}
-
-// SaveUserDomainBatch 批量累加用户域名的访问统计（由 Daemon 定时刷新调用）
-func (mysql *Mysql) SaveUserDomainBatch(username string, domain string, count int) error {
-	db := mysql.GetDB()
-	if db == nil {
-		return errors.New("can't connect mysql")
-	}
-	defer db.Close()
-	_, err := db.Exec(`
-		INSERT INTO user_domains (username, domain, visit_count, last_visited_at) 
-		VALUES (?, ?, ?, NOW()) 
-		ON DUPLICATE KEY UPDATE visit_count = visit_count + ?, last_visited_at = NOW()
-	`, username, domain, count, count)
-	return err
-}
-
-// SaveUserDomainDailyBatch 批量累加用户域名的每日访问统计
-func (mysql *Mysql) SaveUserDomainDailyBatch(username string, domain string, count int, date string) error {
-	db := mysql.GetDB()
-	if db == nil {
-		return errors.New("can't connect mysql")
-	}
-	defer db.Close()
-	_, err := db.Exec(`
-		INSERT INTO user_domains_daily (username, domain, date, visit_count, last_visited_at) 
-		VALUES (?, ?, ?, ?, NOW()) 
-		ON DUPLICATE KEY UPDATE visit_count = visit_count + ?, last_visited_at = NOW()
-	`, username, domain, date, count, count)
-	return err
-}
-
 // GetUserIPs 获取用户最近一个月内连入过的 IP 列表（含缓存的 GeoIP 数据）
 func (mysql *Mysql) GetUserIPs(username string) ([]UserIPInfo, error) {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	rows, err := db.Query(`
 		SELECT client_ip, country, region, city, isp FROM user_ips 
 		WHERE username = ? AND last_connected_at >= NOW() - INTERVAL 30 DAY 
@@ -668,11 +595,10 @@ func (mysql *Mysql) GetUserIPs(username string) ([]UserIPInfo, error) {
 
 // UpdateIPGeo 将前端查询到的 GeoIP 结果回写缓存到数据库
 func (mysql *Mysql) UpdateIPGeo(username, clientIP, country, region, city, isp string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	_, err := db.Exec(`
 		UPDATE user_ips SET country = ?, region = ?, city = ?, isp = ? 
 		WHERE username = ? AND client_ip = ?
@@ -685,11 +611,10 @@ func (mysql *Mysql) GetOnlineUsernames(activeIPs []string) []string {
 	if len(activeIPs) == 0 {
 		return []string{}
 	}
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return []string{}
 	}
-	defer db.Close()
 
 	// 构建 IN (?, ?, ...) 参数
 	placeholders := make([]string, len(activeIPs))
@@ -715,50 +640,33 @@ func (mysql *Mysql) GetOnlineUsernames(activeIPs []string) []string {
 	return usernames
 }
 
-// GetUserTopDomains 获取用户最常访问的前 10 个域名
-func (mysql *Mysql) GetUserTopDomains(username string, limit int) ([]UserDomain, error) {
-	db := mysql.GetDB()
-	if db == nil {
-		return nil, errors.New("can't connect mysql")
-	}
-	defer db.Close()
-	rows, err := db.Query(`
-		SELECT domain, visit_count FROM user_domains 
-		WHERE username = ? AND last_visited_at >= NOW() - INTERVAL 30 DAY 
-		ORDER BY visit_count DESC LIMIT ?
-	`, username, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var domains []UserDomain
-	for rows.Next() {
-		var ud UserDomain
-		if err := rows.Scan(&ud.Domain, &ud.VisitCount); err == nil {
-			domains = append(domains, ud)
-		}
-	}
-	return domains, nil
-}
-
-// CleanOldUserLogs 清理 30 天以前的旧连接与访问数据
+// CleanOldUserLogs 清理 30 天以前的旧连接数据，并限制每个用户最多保留最近 50 条 IP 记录
 func (mysql *Mysql) CleanOldUserLogs() error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	_, errIP := db.Exec("DELETE FROM user_ips WHERE last_connected_at < NOW() - INTERVAL 30 DAY")
-	_, errDomain := db.Exec("DELETE FROM user_domains WHERE last_visited_at < NOW() - INTERVAL 30 DAY")
-	_, errDailyDomain := db.Exec("DELETE FROM user_domains_daily WHERE date < DATE_SUB(CURDATE(), INTERVAL 30 DAY)")
-	if errIP != nil {
-		return errIP
+
+	rows, err := db.Query("SELECT username FROM user_ips GROUP BY username HAVING COUNT(*) > 50")
+	if err == nil {
+		var usernames []string
+		for rows.Next() {
+			var u string
+			if rows.Scan(&u) == nil {
+				usernames = append(usernames, u)
+			}
+		}
+		rows.Close()
+
+		for _, u := range usernames {
+			var cutoff string
+			if err := db.QueryRow("SELECT last_connected_at FROM user_ips WHERE username = ? ORDER BY last_connected_at DESC LIMIT 1 OFFSET 49", u).Scan(&cutoff); err == nil && cutoff != "" {
+				_, _ = db.Exec("DELETE FROM user_ips WHERE username = ? AND last_connected_at < ?", u, cutoff)
+			}
+		}
 	}
-	if errDomain != nil {
-		return errDomain
-	}
-	return errDailyDomain
+	return errIP
 }
 
 // UserTrafficDaily 结构体，用于返回用户每日流量记录
@@ -782,11 +690,10 @@ type UserSubLog struct {
 
 // SaveUserTrafficDaily 保存或累加每日流量
 func (mysql *Mysql) SaveUserTrafficDaily(username string, date string, upload uint64, download uint64) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	_, err := db.Exec(`
 		INSERT INTO user_traffic_daily (username, date, upload, download) 
 		VALUES (?, ?, ?, ?) 
@@ -797,11 +704,10 @@ func (mysql *Mysql) SaveUserTrafficDaily(username string, date string, upload ui
 
 // GetUserTrafficHistory 获取用户最近 limit 天的流量记录
 func (mysql *Mysql) GetUserTrafficHistory(username string, limit int) ([]UserTrafficDaily, error) {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	rows, err := db.Query(`
 		SELECT DATE_FORMAT(date, '%m-%d') as fmt_date, upload, download FROM user_traffic_daily 
 		WHERE username = ? 
@@ -828,11 +734,10 @@ func (mysql *Mysql) GetUserTrafficHistory(username string, limit int) ([]UserTra
 
 // SaveUserSubLog 保存订阅拉取日志
 func (mysql *Mysql) SaveUserSubLog(username, clientIP, userAgent, country, region, city, isp string) error {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	_, err := db.Exec(`
 		INSERT INTO user_sub_logs (username, client_ip, user_agent, country, region, city, isp, accessed_at) 
 		VALUES (?, ?, ?, ?, ?, ?, ?, NOW())
@@ -842,11 +747,10 @@ func (mysql *Mysql) SaveUserSubLog(username, clientIP, userAgent, country, regio
 
 // GetUserSubLogs 获取订阅链接访问日志
 func (mysql *Mysql) GetUserSubLogs(username string, limit int) ([]UserSubLog, error) {
-	db := mysql.GetDB()
+	db := mysql.GetPool()
 	if db == nil {
 		return nil, errors.New("can't connect mysql")
 	}
-	defer db.Close()
 	rows, err := db.Query(`
 		SELECT id, client_ip, user_agent, country, region, city, isp, 
 		       DATE_FORMAT(accessed_at, '%Y-%m-%d %H:%i:%s') as fmt_time 

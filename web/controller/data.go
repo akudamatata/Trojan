@@ -93,8 +93,8 @@ func ScheduleTask() {
 		}
 	})
 
-	// 每分钟计算并保存一次用户的每日流量消耗
-	c.AddFunc("@every 1m", func() {
+	// 每 10 分钟计算并保存一次用户的每日流量消耗
+	c.AddFunc("@every 10m", func() {
 		aggregateUserDailyTraffic()
 	})
 
