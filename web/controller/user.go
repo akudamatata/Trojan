@@ -202,14 +202,34 @@ func CancelExpire(id uint) *ResponseBody {
 	return &responseBody
 }
 
-// ClashSubInfo 鑾峰彇clash璁㈤槄/閫氱敤璁㈤槄淇℃伅
+func decodeSubToken(token string) ([]byte, error) {
+	// URL Query 解码会把未转义的 '+' 变成空格，还原后再尝试多种 Base64 编码
+	normalized := strings.ReplaceAll(strings.TrimSpace(token), " ", "+")
+	encodings := []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	}
+	var lastErr error
+	for _, enc := range encodings {
+		if b, err := enc.DecodeString(normalized); err == nil {
+			return b, nil
+		} else {
+			lastErr = err
+		}
+	}
+	return nil, lastErr
+}
+
+// ClashSubInfo 获取clash订阅/通用订阅信息
 func ClashSubInfo(c *gin.Context) {
 	token := c.Query("token")
 	if token == "" {
 		c.String(200, "token is null")
 		return
 	}
-	decodeByte, err := base64.StdEncoding.DecodeString(token)
+	decodeByte, err := decodeSubToken(token)
 	if err != nil {
 		c.String(200, "token is error")
 		return
