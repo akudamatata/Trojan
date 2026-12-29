@@ -94,12 +94,13 @@ type clashConfig struct {
 }
 
 type clashDNS struct {
-	Enable            bool     `yaml:"enable"`
-	EnhancedMode      string   `yaml:"enhanced-mode"`
-	FakeIPRange       string   `yaml:"fake-ip-range"`
-	Nameserver        []string `yaml:"nameserver"`
-	Fallback          []string `yaml:"fallback,omitempty"`
-	DefaultNameserver []string `yaml:"default-nameserver,omitempty"`
+	Enable                bool     `yaml:"enable"`
+	EnhancedMode          string   `yaml:"enhanced-mode"`
+	FakeIPRange           string   `yaml:"fake-ip-range"`
+	DefaultNameserver     []string `yaml:"default-nameserver,omitempty"`
+	ProxyServerNameserver []string `yaml:"proxy-server-nameserver,omitempty"`
+	Nameserver            []string `yaml:"nameserver"`
+	Fallback              []string `yaml:"fallback,omitempty"`
 }
 
 // RenderClashYAML 将节点与选定模板渲染为 Clash / Mihomo (Clash Verge) 兼容的完整 YAML
@@ -173,12 +174,13 @@ func RenderClashYAML(nodes []TrojanNode, cfg SubConfig, customRules string, stor
 		Mode:      "rule",
 		LogLevel:  "info",
 		DNS: &clashDNS{
-			Enable:            true,
-			EnhancedMode:      "fake-ip",
-			FakeIPRange:       "198.18.0.1/16",
-			DefaultNameserver: []string{"223.5.5.5", "119.29.29.29"},
-			Nameserver:        []string{"https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"},
-			Fallback:          []string{"https://1.1.1.1/dns-query", "https://dns.google/dns-query"},
+			Enable:                true,
+			EnhancedMode:          "fake-ip",
+			FakeIPRange:           "198.18.0.1/16",
+			DefaultNameserver:     []string{"223.5.5.5", "119.29.29.29"},
+			ProxyServerNameserver: []string{"223.5.5.5", "119.29.29.29"},
+			Nameserver:            []string{"https://223.5.5.5/dns-query", "https://1.12.12.12/dns-query"},
+			Fallback:              []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
 		},
 		Proxies:     proxies,
 		ProxyGroups: groups,
