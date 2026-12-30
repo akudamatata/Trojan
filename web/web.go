@@ -305,6 +305,9 @@ func noTokenRouter(router *gin.Engine) {
 	router.GET("/trojan/user/subscribe", func(c *gin.Context) {
 		controller.ClashSubInfo(c)
 	})
+	router.GET("/sub", func(c *gin.Context) {
+		controller.ClashSubInfo(c)
+	})
 }
 
 // Start web启动入口
