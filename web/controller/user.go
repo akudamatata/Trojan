@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os/exec"
 	"strconv"
 	"strings"
@@ -262,7 +263,6 @@ func ClashSubInfo(c *gin.Context) {
 				t, _ := time.ParseInLocation("2006-01-02", user.ExpiryDate, utc)
 				userInfo = fmt.Sprintf("%s, expire=%d", userInfo, t.Unix())
 			}
-			c.Header("content-disposition", fmt.Sprintf("attachment; filename=%s", user.Username))
 			c.Header("subscription-userinfo", userInfo)
 
 			cfg := loadSubConfig()
@@ -279,6 +279,7 @@ func ClashSubInfo(c *gin.Context) {
 			nodes := BuildUserNodes(password, cfg)
 			target := sub.DetectTarget(c.Query("target"), c.Query("flag"), userAgent)
 			if target == sub.TargetBase64 {
+				c.Header("content-disposition", fmt.Sprintf("attachment; filename=\"%s.txt\"; filename*=UTF-8''%s", user.Username, url.PathEscape(user.Username+".txt")))
 				c.String(200, sub.RenderBase64(nodes))
 				return
 			}
@@ -288,6 +289,8 @@ func ClashSubInfo(c *gin.Context) {
 				c.String(500, "render clash config error: "+err.Error())
 				return
 			}
+			c.Header("content-disposition", fmt.Sprintf("attachment; filename=\"%s.yaml\"; filename*=UTF-8''%s", user.Username, url.PathEscape(user.Username+".yaml")))
+			c.Header("content-type", "application/x-yaml; charset=utf-8")
 			c.String(200, yamlOut)
 			return
 		}
